@@ -1,4 +1,10 @@
 frappe.pages["print-designer"].on_page_load = function (wrapper) {
+	frappe.ui.make_app_page({
+		parent: wrapper,
+		single_column: true,
+		hide_sidebar: true,
+	});
+	wrapper.page.wrapper.find(".page-head").hide();
 	// hot reload in development
 	if (frappe.boot.developer_mode) {
 		frappe.hot_update = frappe.hot_update || [];
@@ -182,6 +188,7 @@ const load_print_designer = async (wrapper) => {
 			// immediately, independent of print_designer.bundle.js.
 			await frappe.require("local_fonts.bundle.css");
 			await frappe.require("print_designer.bundle.js");
+			frappe.print_designer?.destroy?.();
 			frappe.print_designer = new frappe.ui.PrintDesigner({
 				wrapper: $parent,
 				print_format: route[1],

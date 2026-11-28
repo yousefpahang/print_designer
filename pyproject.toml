@@ -65,3 +65,6 @@ packages = [
 # "libxcb1",
 # "libxext6",
 # "libcurl3-gnutls",
+
+[tool.bench.frappe-dependencies]
+frappe = ">=15.0.0"
