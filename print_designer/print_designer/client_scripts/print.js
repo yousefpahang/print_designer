@@ -1,33 +1,8 @@
 // TODO: revisit and properly implement this client script
+const frappe_print_page_load = frappe.pages["print"].on_page_load;
 frappe.pages["print"].on_page_load = function (wrapper) {
 	frappe.require(["pdfjs.bundle.css", "print_designer.bundle.css"]);
-	frappe.ui.make_app_page({
-		parent: wrapper,
-	});
-
-	let print_view = new frappe.ui.form.PrintView(wrapper);
-
-	$(wrapper).bind("show", () => {
-		const route = frappe.get_route();
-		const doctype = route[1];
-		const docname = route.slice(2).join("/");
-		if (!frappe.route_options || !frappe.route_options.frm) {
-			frappe.model.with_doc(doctype, docname, () => {
-				let frm = { doctype: doctype, docname: docname };
-				frm.doc = frappe.get_doc(doctype, docname);
-				frappe.model.with_doctype(doctype, () => {
-					frm.meta = frappe.get_meta(route[1]);
-					print_view.show(frm);
-				});
-			});
-		} else {
-			print_view.frm = frappe.route_options.frm.doctype
-				? frappe.route_options.frm
-				: frappe.route_options.frm.frm;
-			frappe.route_options.frm = null;
-			print_view.show(print_view.frm);
-		}
-	});
+	frappe_print_page_load(wrapper);
 };
 frappe.ui.form.PrintView = class PrintView extends frappe.ui.form.PrintView {
 	constructor(wrapper) {
@@ -138,8 +113,8 @@ frappe.ui.form.PrintView = class PrintView extends frappe.ui.form.PrintView {
 		const pdfEl = this.createPdfEl(url, wrapperContainer);
 		const onError = () => {
 			this.print_wrapper.find(".print-designer-wrapper").hide();
-			this.full_page_btn.show();
-			this.pdf_btn.show();
+			this.designer_toolbar.hide();
+			this.framework_toolbar.show();
 			this.letterhead_selector.show();
 			this.sidebar_dynamic_section.show();
 			this.print_btn.show();
@@ -186,9 +161,10 @@ frappe.ui.form.PrintView = class PrintView extends frappe.ui.form.PrintView {
 			this.print_wrapper.find(".preview-beta-wrapper").hide();
 			this.print_wrapper.find(".print-designer-wrapper").show();
 			this.designer_pdf(print_format);
+			this.framework_toolbar.hide();
+			this.designer_toolbar.show();
 			this.full_page_btn.hide();
 			this.pdf_btn.hide();
-			this.page.add_menu_item("Download PDF", () => this.render_pdf());
 			this.print_btn.hide();
 			this.letterhead_selector.hide();
 			this.sidebar_dynamic_section.hide();
@@ -198,8 +174,8 @@ frappe.ui.form.PrintView = class PrintView extends frappe.ui.form.PrintView {
 			return;
 		}
 		this.print_wrapper.find(".print-designer-wrapper").hide();
-		this.full_page_btn.show();
-		this.pdf_btn.show();
+		this.designer_toolbar.hide();
+		this.framework_toolbar.show();
 		this.print_btn.show();
 		this.letterhead_selector.show();
 		this.sidebar_dynamic_section.show();
@@ -209,6 +185,15 @@ frappe.ui.form.PrintView = class PrintView extends frappe.ui.form.PrintView {
 		super.preview();
 	}
 	setup_toolbar() {
+		const toolbar_controls = () =>
+			this.page.page_actions
+				.find("button")
+				.add(this.page.menu.children())
+				.not(".primary-action");
+		const existing = toolbar_controls();
+		super.setup_toolbar();
+		this.framework_toolbar = toolbar_controls().not(existing);
+
 		this.print_btn = this.page.set_primary_action(
 			__("Print"),
 			() => this.printit(),
@@ -239,50 +224,24 @@ frappe.ui.form.PrintView = class PrintView extends frappe.ui.form.PrintView {
 			"",
 			__("Form")
 		);
+		this.page.add_menu_item(__("Download PDF"), () => this.render_pdf());
+		this.designer_toolbar = toolbar_controls().not(existing).not(this.framework_toolbar);
 	}
 	setup_sidebar() {
-		this.sidebar = this.page.sidebar.addClass("print-preview-sidebar");
-
-		this.print_format_item = this.add_sidebar_item({
-			fieldtype: "Link",
-			fieldname: "print_format",
-			options: "Print Format",
-			placeholder: __("Print Format"),
-			get_query: () => {
-				return { filters: { doc_type: this.frm.doctype } };
-			},
-			change: () => {
-				if (this.print_format_item.value == this.print_format_item.last_value) return;
-				this.toolbar_print_format_selector.set_value(this.print_format_item.value);
-				this.refresh_print_format();
-			},
-		});
-		this.print_format_selector = this.print_format_item.$input;
-
-		this.language_item = this.add_sidebar_item({
-			fieldtype: "Link",
-			fieldname: "language",
-			placeholder: __("Language"),
-			options: "Language",
-			change: () => {
-				if (this.language_item.value == this.language_item.last_value) return;
-				this.toolbar_language_selector.set_value(this.language_item.value);
-				this.set_user_lang();
-				this.preview();
-			},
-		});
-		this.language_selector = this.language_item.$input;
-
-		this.letterhead_selector = this.add_sidebar_item({
-			fieldtype: "Link",
-			fieldname: "letterhead",
-			options: "Letter Head",
-			placeholder: __("Letter Head"),
-			change: () => this.preview(),
-		}).$input;
-		this.sidebar_dynamic_section = $(`<div class="dynamic-settings"></div>`).appendTo(
-			this.sidebar
-		);
+		super.setup_sidebar();
+		this.print_format_item = this.print_format_field;
+		this.language_item = this.language_field;
+		for (const [field, toolbar] of [
+			[this.print_format_field, "toolbar_print_format_selector"],
+			[this.language_field, "toolbar_language_selector"],
+		]) {
+			const change = field.df.change;
+			field.df.change = (...args) => {
+				if (field.value == field.last_value) return;
+				this[toolbar]?.set_value(field.value);
+				return change(...args);
+			};
+		}
 	}
 	set_default_print_language() {
 		super.set_default_print_language();
