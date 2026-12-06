@@ -228,13 +228,29 @@ frappe.ui.form.PrintView = class PrintView extends frappe.ui.form.PrintView {
 		this.designer_toolbar = toolbar_controls().not(existing).not(this.framework_toolbar);
 	}
 	setup_sidebar() {
-		super.setup_sidebar();
+		// Frappe v15 keeps only `language_selector` ($input), not `language_field`
+		// (added in v16). Capture the sidebar controls by fieldname so this works on both.
+		const sidebar_fields = {};
+		const add_sidebar_item = this.add_sidebar_item;
+		this.add_sidebar_item = (df, ...args) => {
+			const field = add_sidebar_item.call(this, df, ...args);
+			if (df?.fieldname) sidebar_fields[df.fieldname] = field;
+			return field;
+		};
+		try {
+			super.setup_sidebar();
+		} finally {
+			delete this.add_sidebar_item;
+		}
+		this.print_format_field ||= sidebar_fields.print_format;
+		this.language_field ||= sidebar_fields.language;
 		this.print_format_item = this.print_format_field;
 		this.language_item = this.language_field;
 		for (const [field, toolbar] of [
 			[this.print_format_field, "toolbar_print_format_selector"],
 			[this.language_field, "toolbar_language_selector"],
 		]) {
+			if (!field?.df) continue;
 			const change = field.df.change;
 			field.df.change = (...args) => {
 				if (field.value == field.last_value) return;
