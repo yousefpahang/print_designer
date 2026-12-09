@@ -97,6 +97,15 @@ before_request = ["print_designer.pdf_generator.pdf.before_request"]
 after_request = ["print_designer.pdf_generator.pdf.after_request"]
 
 pdf_generator = "print_designer.pdf_generator.pdf.get_pdf"
+
+# Use Chrome for Print Designer formats (see chrome_default.py)
+after_migrate = ["print_designer.chrome_default.set_chrome_for_print_designer_formats"]
+
+doc_events = {
+	"Print Format": {
+		"before_insert": "print_designer.chrome_default.set_chrome_on_new_format",
+	},
+}
 # Desk Notifications
 # ------------------
 # See frappe.core.notifications.get_notification_config
