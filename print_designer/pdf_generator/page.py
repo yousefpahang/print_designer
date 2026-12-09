@@ -319,13 +319,21 @@ class Page:
 			raise ValueError("Stream handle not returned from Page.printToPDF")
 		return self.get_pdf_from_stream(result["stream"], raw)
 
-	def get_pdf_stream_id(self):
-		# wait for task to complete
-		self.session.wait_for_event(self.wait_for_pdf)
-		# wait for event to complete
-		task = self.wait_for_pdf.result()
-		future = task.result()
-		stream_id = future["result"]["stream"]
+	def get_pdf_stream_id(self, timeout=None):
+		# `wait_for_pdf` finishes once Page.printToPDF is *sent* and returns the future of
+		# Chrome's reply. Wait for that reply too: a slow header/footer (large images)
+		# otherwise fails with "InvalidStateError: Result is not set."
+		timeout = timeout or frappe.conf.get("pdf_header_footer_timeout") or 30
+		self.session.wait_for_event(self.wait_for_pdf, timeout)
+		if not self.wait_for_pdf.done():
+			raise TimeoutError(f"Header/footer PDF request was not sent within {timeout} seconds")
+		response = self.wait_for_pdf.result()
+		if not response.done():
+			# shield: a timeout must not cancel the reply future the socket reader still resolves
+			self.session.wait_for_event(asyncio.shield(response), timeout)
+		if not response.done():
+			raise TimeoutError(f"Header/footer PDF was not ready within {timeout} seconds")
+		stream_id = response.result()["result"]["stream"]
 		return stream_id
 
 	def get_pdf_from_stream(self, stream_id, raw=False):
