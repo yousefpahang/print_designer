@@ -96,6 +96,9 @@ before_request = ["print_designer.pdf_generator.pdf.before_request"]
 
 after_request = ["print_designer.pdf_generator.pdf.after_request"]
 
+# stop and reap chromium started by background jobs (e.g. email attachments)
+after_job = ["print_designer.pdf_generator.pdf.after_job"]
+
 pdf_generator = "print_designer.pdf_generator.pdf.get_pdf"
 
 # Use Chrome for Print Designer formats (see chrome_default.py)

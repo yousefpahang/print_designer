@@ -1,15 +1,18 @@
+import atexit
 import os
 import platform
+import shutil
 import subprocess
+import threading
 import time
 from pathlib import Path
 
 import frappe
 import requests
 
-# TODO: close browser when worker is killed.
-
 DEFAULT_CHROMIUM_START_TIMEOUT = 10 # seconds
+# seconds to wait for chromium to exit after SIGTERM, and again after SIGKILL.
+CHROMIUM_STOP_TIMEOUT = 5
 
 class FrappePDFGenerator:
 
@@ -23,36 +26,83 @@ class FrappePDFGenerator:
 
 	_browsers = []
 
+	# Guards the singleton, the chromium process and the list of active browsers.
+	# Production runs gunicorn gthread workers, so several requests share them.
+	_lock = threading.RLock()
+
+	_atexit_registered = False
+
 	def add_browser(self, browser):
-		self._browsers.append(browser)
+		with self._lock:
+			self._browsers.append(browser)
 
 	def remove_browser(self, browser):
-		if browser in self._browsers:
-			self._browsers.remove(browser)
+		with self._lock:
+			if browser in self._browsers:
+				self._browsers.remove(browser)
+
+	@classmethod
+	def acquire(cls):
+		"""
+		Get the running generator and register a lease on it in one step, so another
+		thread can not close chromium in between. Always pair with release().
+		"""
+		with cls._lock:
+			generator = cls()
+			lease = frappe.utils.random_string(10)
+			generator.add_browser(lease)
+			return generator, lease
+
+	def release(self, lease):
+		self.remove_browser(lease)
 
 	def __new__(cls):
-		# Rebuild singleton when chromium subprocess is missing or has exited.
-		# subprocess.Popen stays truthy after the underlying process dies, so
-		# `not cls._instance._chromium_process` never trips — use poll() instead.
-		if (
-			cls._instance is None
-			or cls._instance._chromium_process is None
-			or cls._instance._chromium_process.poll() is not None
-		):
-			cls._instance = super().__new__(cls)
-		return cls._instance
+		with cls._lock:
+			instance = cls._instance
+			if instance is not None and instance._is_alive():
+				return instance
+			# Rebuild singleton when chromium subprocess is missing or has exited.
+			if instance is not None:
+				# reap the exited process and close its pipes.
+				instance._stop_process()
+			instance = super().__new__(cls)
+			instance._chromium_process = None
+			instance._chromium_path = None
+			instance._devtools_url = None
+			instance._owner_pid = os.getpid()
+			instance._initialize_chromium()
+			cls._instance = instance
+			cls._register_atexit()
+			return instance
 
 	def __init__(self):
+		# Everything is set up in __new__, under the lock.
+		pass
 
-		"""Initialize only once."""
-		if hasattr(self, "_initialized"):  # Prevent multiple initializations
+	def _is_alive(self):
+		if self._chromium_process is None:
+			# external chromium (chromium_websocket_url): nothing to manage here.
+			return bool(getattr(self, "CHROMIUM_WEBSOCKET_URL", ""))
+		# A forked child (e.g. RQ work horse) can not wait on its parent's chromium.
+		if self._owner_pid != os.getpid():
+			return False
+		# poll() also reaps the process when it has exited.
+		return self._chromium_process.poll() is None
+
+	@classmethod
+	def _register_atexit(cls):
+		if cls._atexit_registered:
 			return
-		self._initialized = True  # Mark as initialized
+		cls._atexit_registered = True
+		atexit.register(cls._shutdown)
 
-		self._chromium_process = None
-		self._chromium_path = None
-		self._devtools_url = None
-		self._initialize_chromium()
+	@classmethod
+	def _shutdown(cls):
+		"""Stop and reap chromium when the worker exits normally (restart, max_requests)."""
+		with cls._lock:
+			if cls._instance is not None:
+				cls._instance._stop_process()
+				cls._instance = None
 
 	def _initialize_chromium(self):
 		# ideally browser is initailized from before request hook.
@@ -225,9 +275,65 @@ class FrappePDFGenerator:
 			)
 		else:
 			self._chromium_process = subprocess.Popen(
-				command_args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+				self._with_parent_death_signal(command_args),
+				stdin=subprocess.DEVNULL,
+				# stdout is never read: a full pipe would block chromium.
+				stdout=subprocess.DEVNULL,
+				stderr=subprocess.PIPE,
+				text=True,
 			)
+		self._owner_pid = os.getpid()
 		return self._chromium_process
+
+	def _with_parent_death_signal(self, command_args):
+		"""
+		Start chromium through `setpriv --pdeathsig KILL` (util-linux) on Linux.
+		The kernel then kills chromium when the worker that started it dies
+		(gunicorn timeout, SIGKILL, crash), so no orphaned chromium keeps running.
+		setpriv execs chromium, so the pid stays the same.
+		Not using preexec_fn: it is unsafe in threaded workers.
+		Disable with `"chromium_pdeathsig": 0` in common_site_config.json.
+		"""
+		if platform.system().lower() != "linux":
+			return command_args
+		if not frappe.get_common_site_config().get("chromium_pdeathsig", 1):
+			return command_args
+		setpriv = shutil.which("setpriv")
+		if not setpriv:
+			return command_args
+		return [setpriv, "--pdeathsig", "KILL", *command_args]
+
+	def _stop_process(self, timeout=CHROMIUM_STOP_TIMEOUT):
+		"""
+		Terminate chromium and reap it.
+		terminate() alone leaves a <defunct> (zombie) process until the parent
+		calls wait(), which a worker that prints no more PDFs never does.
+		"""
+		process = self._chromium_process
+		self._chromium_process = None
+		self._devtools_url = None
+		if process is None:
+			return
+		try:
+			if self._owner_pid != os.getpid():
+				# inherited through fork: not our child, we can not wait on it.
+				return
+			if process.poll() is None:
+				process.terminate()
+				try:
+					process.wait(timeout=timeout)
+				except subprocess.TimeoutExpired:
+					process.kill()
+					process.wait(timeout=timeout)
+		except Exception:
+			frappe.log_error(title="Error stopping Chromium", message=frappe.get_traceback())
+		finally:
+			for stream in (process.stdin, process.stdout, process.stderr):
+				if stream:
+					try:
+						stream.close()
+					except Exception:
+						pass
 
 	def _set_devtools_url(self):
 		"""
@@ -241,6 +347,15 @@ class FrappePDFGenerator:
 		TODO:
 		final approch can be decided later after testing in production.
 		"""
+		with self._lock:
+			self._read_devtools_url()
+
+	def _read_devtools_url(self):
+		if self._devtools_url:
+			# another request already read it.
+			return
+		if self._chromium_process is None:
+			raise RuntimeError("Chromium is not running.")
 		stderr = self._chromium_process.stderr
 		start_time = time.time()
 
@@ -256,21 +371,20 @@ class FrappePDFGenerator:
 					break
 
 		if not self._devtools_url:
-			self._chromium_process.terminate()
+			self._stop_process()
 			raise TimeoutError("Chromium took too long to start.")
 
 	def _close_browser(self):
 		"""
 		Close the headless Chromium browser.
 		"""
-		if self._browsers:
-			frappe.log("Cannot close Chromium as there are active browser instances.")
-			return
-		if self._chromium_process:
-			self._chromium_process.terminate()
-		FrappePDFGenerator._instance = None
-		self._chromium_process = None
-		self._devtools_url = None
+		with self._lock:
+			if self._browsers:
+				frappe.log("Cannot close Chromium as there are active browser instances.")
+				return
+			self._stop_process()
+			if FrappePDFGenerator._instance is self:
+				FrappePDFGenerator._instance = None
 		frappe.log("Headless Chromium closed successfully.")
 
 	# not used anywhere in the code. read _set_devtools_url for more info.  useful in case we want to take different approch to fetch devtools url.

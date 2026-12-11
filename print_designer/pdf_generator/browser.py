@@ -57,6 +57,10 @@ class Browser:
 				self.footer_page.close()
 
 			self.close()
+		except BaseException:
+			# close the CDP websocket and its event loop when rendering fails.
+			self._close_session_quietly()
+			raise
 		finally:
 			generator.remove_browser(self.browserID)
 
@@ -421,6 +425,15 @@ class Browser:
 
 	def close(self):
 		self.session.disconnect()
+
+	def _close_session_quietly(self):
+		session = getattr(self, "session", None)
+		if session is None:
+			return
+		try:
+			session.disconnect()
+		except Exception:
+			pass
 
 
 class PageSize:
